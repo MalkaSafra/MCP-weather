@@ -7,20 +7,14 @@ mcp = FastMCP("weather-Israel")
 
 FORECAST_URL = "https://www.weather2day.co.il/forecast"
 
-# משתנים גלובליים לשמירת מצב הדפדפן בין קריאות שונות של ה-LLM
 _playwright: Playwright | None = None
 _browser: Browser | None = None
 _page: Page | None = None
 
 async def get_page() -> Page:
-    """
-    פונקציית עזר שמוודאת שהדפדפן פתוח. 
-    אם הוא סגור - היא פותחת אותו ומחזירה את הדף הנוכחי.
-    """
     global _playwright, _browser, _page
     if _page is None:
         _playwright = await async_playwright().start()
-        # headless=False כדי שנראה את הדפדפן נפתח על המסך כפי שנדרש במטלה
         _browser = await _playwright.chromium.launch(headless=False)
         _page = await _browser.new_page()
     return _page
@@ -31,9 +25,7 @@ async def open_weather_forecast_israel() -> str:
     """Opens the browser and navigates to the Israel weather forecast page."""
     page = await get_page()
     try:
-        await page.goto(FORECAST_URL, timeout=30000)
-        # ממתינים שהדף יטען במלואו
-        await page.wait_for_load_state("networkidle")
+        await page.goto(FORECAST_URL, wait_until="domcontentloaded", timeout=60000)
         return f"Successfully opened weather forecast page at {FORECAST_URL}"
     except PlaywrightTimeout:
         return "Timeout error: The weather page took too long to load."
@@ -41,20 +33,16 @@ async def open_weather_forecast_israel() -> str:
 
 @mcp.tool()
 async def enter_weather_forecast_city_israel(city: str) -> str:
-    """Enters the specified city name into the search field on the weather page.
-    
-    Args:
-        city: The name of the city in Israel (in Hebrew, e.g., 'ירושלים').
+    """Enters the specified city name into the search field.
+    IMPORTANT: You must pass the city name in HEBREW (e.g., 'תל אביב').
     """
     page = await get_page()
-    
     try:
-        # חיפוש שורת הטקסט באתר
-        search_input = page.locator("input[type='text'], input[placeholder*='חיפוש'], input[placeholder*='עיר']").first
+        search_input = page.locator("input[type='text']:visible, input[type='search']:visible, input[placeholder*='חיפוש']:visible").first
+        await search_input.wait_for(state="visible", timeout=15000)
+        await search_input.click()
         await search_input.fill(city)
-        
-        # המתנה קצרה כדי לאפשר לרשימה הנפתחת (Dropdown) להופיע
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(2.0) # המתנה לפתיחת החלונית
         return f"Successfully entered the city '{city}' into the search field."
     except Exception as e:
         return f"Failed to enter city name. Error: {str(e)}"
@@ -62,41 +50,62 @@ async def enter_weather_forecast_city_israel(city: str) -> str:
 
 @mcp.tool()
 async def select_weather_forecast_city_israel() -> str:
-    """Selects the first city from the dropdown list by pressing Enter."""
+    """Selects the specific city from the search results to load its detailed forecast."""
     page = await get_page()
-    
     try:
-        # לחיצה על אנטר לרוב בוחרת את התוצאה הראשונה בהשלמה האוטומטית
-        await page.keyboard.press("Enter")
+        # חזרה לפוקוס על שורת החיפוש, ירידה למטה עם החץ ובחירה עם אנטר
+        search_input = page.locator("input[type='text']:visible, input[type='search']:visible, input[placeholder*='חיפוש']:visible").first
+        await search_input.focus()
+        await search_input.press("ArrowDown")
+        await asyncio.sleep(0.5)
+        await search_input.press("Enter")
         
-        # המתנה כדי לתת לדף התחזית של העיר להיטען
+        # ממתינים שהעמוד החדש של העיר יטען
+        await page.wait_for_load_state("domcontentloaded")
         await asyncio.sleep(3.0)
-        return "Successfully selected the city from the dropdown and loaded the forecast."
+        return "Successfully navigated to the specific city's forecast page."
     except Exception as e:
          return f"Failed to select city. Error: {str(e)}"
 
 
 @mcp.tool()
 async def extract_weather_info_israel() -> str:
-    """Extracts the weather forecast information from the current loaded page and cleans it up (RAG)."""
+    """Extracts the specific weather forecast information from the loaded city page."""
     page = await get_page()
-    
     try:
-        # חילוץ כל הטקסט החשוף מתוך גוף הדף
-        text_content = await page.evaluate("document.body.innerText")
+        # מיקוד החילוץ באזור התוכן המרכזי כדי למנוע "רעש" (Noisy RAG) משאר האתר
+        content = await page.evaluate('''() => {
+            const mainNode = document.querySelector('main, #main, .content, .forecast-container, article') || document.body;
+            return mainNode.innerText;
+        }''')
         
-        # ניקוי הטקסט: הסרת שורות ריקות ורווחים מיותרים כדי לחסוך בטוקנים
-        lines = [line.strip() for line in text_content.splitlines() if line.strip()]
+        lines = [line.strip() for line in content.splitlines() if line.strip()]
         cleaned_text = "\n".join(lines)
-        
-        return f"Extracted Weather Data from page:\n{cleaned_text}"
+        return f"Extracted Weather Data:\n{cleaned_text}"
     except Exception as e:
          return f"Failed to extract weather data. Error: {str(e)}"
 
 
+@mcp.tool()
+async def close_weather_browser_israel() -> str:
+    """Closes the browser. Call this tool ONLY when you have fully finished answering the user's query."""
+    global _playwright, _browser, _page
+    try:
+        if _browser:
+            await _browser.close()
+        if _playwright:
+            await _playwright.stop()
+        
+        _page = None
+        _browser = None
+        _playwright = None
+        return "Successfully closed the browser."
+    except Exception as e:
+        return f"Failed to close browser. Error: {str(e)}"
+
+
 def main():
     mcp.run(transport="stdio")
-
 
 if __name__ == "__main__":
     main()

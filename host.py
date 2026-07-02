@@ -6,7 +6,6 @@ from contextlib import AsyncExitStack
 from typing import Any
 from client import MCPClient
 from dotenv import load_dotenv
-from openai import OpenAI
 
 load_dotenv()
 
@@ -18,21 +17,17 @@ class ChatHost:
         self.clients_connected = False
         self.exit_stack = AsyncExitStack()
         
-        # התחברות ל-Groq (חינמי לחלוטין) עם מעקף נטפרי
-        api_key = os.getenv("GROQ_API_KEY")
-        if not api_key:
-            print("⚠️ שגיאה: לא נמצא מפתח GROQ_API_KEY בקובץ ה-.env")
+        # שליפת המפתח של Cohere מקובץ ה-.env
+        self.api_key = os.getenv("COHERE_API_KEY")
+        if not self.api_key:
+            print("⚠️ שגיאה: לא נמצא מפתח COHERE_API_KEY בקובץ ה-.env")
             exit(1)
             
-        transport = httpx.HTTPTransport(verify=False)
-        self.client = OpenAI(
-            api_key=api_key,
-            base_url="https://api.groq.com/openai/v1",
-            http_client=httpx.Client(transport=transport)
-        )
+        # יצירת לקוח אסינכרוני של httpx עם עקיפת אימות נטפרי
+        transport = httpx.AsyncHTTPTransport(verify=False)
+        self.client = httpx.AsyncClient(transport=transport, timeout=120.0)
 
     async def connect_mcp_clients(self):
-        """Connect all configured MCP clients once."""
         if self.clients_connected:
             return
 
@@ -46,112 +41,132 @@ class ChatHost:
         self.clients_connected = True
 
     async def get_available_tools(self) -> list[dict[str, Any]]:
-        """Collect tools from all MCP clients and map them back to their owner."""
         await self.connect_mcp_clients()
         self.tool_clients = {}
-        available_tools: list[dict[str, Any]] = []
+        available_tools = []
 
         for client in self.mcp_clients:
             if client.session is None:
-                print(f"Warning: MCP client {client.client_name} is not connected, skipping")
                 continue
 
             try:
                 response = await client.session.list_tools()
                 for tool in response.tools:
                     exposed_name = f"{client.client_name}__{tool.name}"
-                    if exposed_name in self.tool_clients:
-                        raise RuntimeError(f"Duplicate tool name detected: {exposed_name}")
-
                     self.tool_clients[exposed_name] = (client, tool.name)
-                    available_tools.append(
-                        {
-                            "name": exposed_name,
-                            "description": f"[{client.client_name}] {tool.description}",
-                            "input_schema": tool.inputSchema,
-                        }
-                    )
-            except Exception as e:
-                print(f"Warning: Failed to get tools from {client.client_name}: {str(e)}")
-                continue
 
-        if not available_tools:
-            raise RuntimeError("No tools available from any MCP client")
+                    # המרה דינמית לפורמט הכלים הייעודי והייחודי של קוהיר
+                    params = {}
+                    if isinstance(tool.inputSchema, dict):
+                        properties = tool.inputSchema.get("properties", {})
+                        required = tool.inputSchema.get("required", [])
+                        for p_name, p_info in properties.items():
+                            params[p_name] = {
+                                "description": p_info.get("description", ""),
+                                "type": p_info.get("type", "str"),
+                                "isRequired": p_name in required
+                            }
+
+                    available_tools.append({
+                        "name": exposed_name,
+                        "description": f"[{client.client_name}] {tool.description}",
+                        "parameter_definitions": params
+                    })
+            except Exception as e:
+                print(f"Warning: Failed to get tools: {str(e)}")
 
         return available_tools
 
     async def process_query(self, query: str) -> str:
-        """Process a query using Groq and available tools"""
-        messages = [{"role": "user", "content": query}]
-        available_tools = await self.get_available_tools()
-        
-        # המרת הפורמט לפורמט הסטנדרטי של OpenAI/Groq
-        groq_tools = []
-        for t in available_tools:
-            groq_tools.append({
-                "type": "function",
-                "function": {
-                    "name": t["name"],
-                    "description": t["description"],
-                    "parameters": t["input_schema"]
-                }
-            })
-
+        tools = await self.get_available_tools()
+        chat_history = []
         final_text = []
+        message = query
+        tool_results = None
 
         while True:
-            # שימוש במודל Llama של Groq
-            response = self.client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
-                messages=messages,
-                tools=groq_tools if groq_tools else None
+            # בניית הבקשה ל-API של קוהיר
+            payload = {
+                "model": "command-r-08-2024",
+                "message": message,
+                "chat_history": chat_history,
+            }
+            
+            if tools:
+                payload["tools"] = tools
+                
+            # קוהיר דורשת שליחת תוצאות פונקציות תחת מפתח נפרד
+            if tool_results:
+                payload["tool_results"] = tool_results
+
+            headers = {
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+                "Accept": "application/json"
+            }
+
+            # פניה אסינכרונית ישירה לשרתים של קוהיר
+            response = await self.client.post(
+                "https://api.cohere.com/v1/chat",
+                json=payload,
+                headers=headers
             )
 
-            message = response.choices[0].message
-            messages.append(message.model_dump(exclude_none=True))
+            if response.status_code != 200:
+                raise RuntimeError(f"Cohere API Error: {response.status_code} - {response.text}")
 
-            if message.content:
-                final_text.append(message.content)
+            data = response.json()
 
-            # אם המודל לא ביקש להפעיל כלים, מסיימים את הלולאה
-            if not message.tool_calls:
+            # איסוף התשובה מהמודל
+            if data.get("text"):
+                final_text.append(data["text"])
+
+            # עדכון היסטוריית השיחה להמשך הלולאה
+            if "chat_history" in data:
+                chat_history = data["chat_history"]
+            else:
+                chat_history.append({"role": "USER", "message": message})
+                chat_history.append({"role": "CHATBOT", "message": data.get("text", "")})
+
+            # אם לא התבקשנו להפעיל כלים נוספים, יוצאים מהלולאה ומחזירים תשובה למשתמש
+            if not data.get("tool_calls"):
                 break
 
-            for tool_call in message.tool_calls:
-                tool_name = tool_call.function.name
-                tool_args = json.loads(tool_call.function.arguments)
+            tool_results = []
+            # בקוהיר, כמשחזירים תוצאות של כלי, ההודעה המרכזית צריכה להיות ריקה
+            message = "" 
+
+            for tc in data["tool_calls"]:
+                tool_name = tc["name"]
+                tool_args = tc.get("parameters", {})
 
                 if tool_name not in self.tool_clients:
                     raise RuntimeError(f"Unknown tool requested by model: {tool_name}")
 
                 client, original_tool_name = self.tool_clients[tool_name]
-                if client.session is None:
-                    raise RuntimeError(f"MCP client {client.client_name} is not connected")
 
-                # מפעילים את הכלי!
+                # מפעילים את הכלי הלוקאלי (הדפדפן של פליירייט)
                 final_text.append(f"\n[ מפעיל את הפונקציה: {tool_name}... ]")
                 result = await client.session.call_tool(original_tool_name, tool_args)
-                
-                # מחלצים את הטקסט מתוך תוצאת הפעולה ומחזירים ל-LLM
+
+                # חילוץ תוצאת הפונקציה לטקסט
                 tool_result_text = "\n".join([c.text for c in result.content if hasattr(c, 'type') and c.type == 'text'])
-                
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,
-                    "content": tool_result_text
+
+                # עיטוף התוצאה במבנה הייעודי שקוהיר מצפה לו
+                tool_results.append({
+                    "call": tc,
+                    "outputs": [{"result": tool_result_text}]
                 })
 
         return "\n".join(final_text)
     
     async def chat_loop(self):
-        """Run an interactive chat loop"""
-        print("\nMCP Client Started (Powered by Groq)!")
+        print("\nMCP Client Started (Powered Native Cohere API)!")
         print("Type your queries or 'quit' to exit.")
         
         while True:
             try:
                 query = input("\nQuery: ").strip()
-                
                 if query.lower() == 'quit':
                     break
                 
@@ -162,10 +177,11 @@ class ChatHost:
                 print(f"\nchat_loop Error: {str(e)}")
                 
     async def cleanup(self):
-        """Clean up resources"""
         for client in reversed(self.mcp_clients):
             await client.cleanup()
         await self.exit_stack.aclose()
+        # סגירת החיבור האסינכרוני הראשי
+        await self.client.aclose()
         
 async def main():
     host = ChatHost()
