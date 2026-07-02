@@ -90,6 +90,13 @@ class ChatHost:
                 "model": "command-r-08-2024",
                 "message": message,
                 "chat_history": chat_history,
+                "preamble": """
+                You are an AI assistant specialized in checking weather in Israel using a browser.
+                Your instructions:
+                1. Always use Hebrew for city names.
+                2. When you have finished extracting the weather information, you MUST call the 'close_weather_browser_israel' tool.
+                3. Be concise and accurate.
+                """
             }
             
             if tools:
